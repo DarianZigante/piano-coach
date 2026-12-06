@@ -153,7 +153,9 @@
     var el = c.cursorElement, wrap = $('scoreWrap');
     if (el) {
       var r = el.getBoundingClientRect(), w = wrap.getBoundingClientRect();
-      if (r.top < w.top + 8 || r.bottom > w.bottom - 8) wrap.scrollTo({ top: wrap.scrollTop + (r.top - w.top) - 36, behavior: 'smooth' });
+      // Keep the line being played at the top of the view, so the lines that follow are always visible.
+      var off = (r.top - w.top) - 36, room = wrap.scrollHeight - wrap.clientHeight - wrap.scrollTop;
+      if (off < -12 || (off > 12 && room > 1)) wrap.scrollTo({ top: wrap.scrollTop + off, behavior: 'smooth' });
     }
   }
   function stepRange(fromBar, toBar) {
@@ -246,8 +248,8 @@
     // Voice-call processing would erase held piano notes, so all of it is switched off.
     return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } }).then(function (stream) {
       var Ctx = window.AudioContext || window.webkitAudioContext, ctx = new Ctx();
-      var src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(1024, 1, 1), mute = ctx.createGain();
-      mute.gain.value = 0; src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+      var src = ctx.createMediaStreamSource(stream), mute = ctx.createGain();
+      mute.gain.value = 0; mute.connect(ctx.destination);
       var ear = new Ear({ sampleRate: ctx.sampleRate });
       ear.onFrame = onFrame;
       var fol = new Follower(ear);
@@ -265,12 +267,32 @@
       fol.cb.done = function (i, st) { clearTimeout(sayTimer); paintStep(i, st.firstTry ? GOOD : SLOW); note((st.firstTry ? 'ok' : 'done') + ' ' + (i + 1)); };
       fol.cb.finish = function () { finish(); };
       var failed = false;
-      proc.onaudioprocess = function (ev) {
+      function feed(block) {
         if (failed) return;
-        try { ear.push(ev.inputBuffer.getChannelData(0)); } catch (err) { failed = true; say('The listener stopped unexpectedly. <small>Reload the page to start again. (' + esc(String(err && err.message || err)).slice(0, 120) + ')</small>', 'bad'); }
-      };
-      S.audio = { ctx: ctx, stream: stream, proc: proc, src: src }; S.ear = ear; S.fol = fol;
-      return ctx.state === 'suspended' ? ctx.resume() : undefined;
+        try { ear.push(block); } catch (err) { failed = true; say('The listener stopped unexpectedly. <small>Reload the page to start again. (' + esc(String(err && err.message || err)).slice(0, 120) + ')</small>', 'bad'); }
+      }
+      function ready(proc, kind) {
+        src.connect(proc); proc.connect(mute);
+        S.audio = { ctx: ctx, stream: stream, proc: proc, src: src, kind: kind }; S.ear = ear; S.fol = fol;
+        return ctx.state === 'suspended' ? ctx.resume() : undefined;
+      }
+      function oldWay() {
+        var proc = ctx.createScriptProcessor(1024, 1, 1);
+        proc.onaudioprocess = function (ev) { feed(ev.inputBuffer.getChannelData(0)); };
+        return ready(proc, 'script');
+      }
+      // Sound is collected on the audio thread and handed over in blocks, so a busy moment on the
+      // page (drawing, scrolling) delays the listener slightly instead of making it lose sound.
+      if (!ctx.audioWorklet || !window.AudioWorkletNode) return oldWay();
+      var code = 'class Tap extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(1024);this.n=0;}' +
+        'process(i){var c=i[0]&&i[0][0];if(c){for(var k=0;k<c.length;k++){this.b[this.n++]=c[k];if(this.n===1024){this.port.postMessage(this.b,[this.b.buffer]);this.b=new Float32Array(1024);this.n=0;}}}return true;}}' +
+        'registerProcessor("piano-tap",Tap);';
+      var modUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+      return ctx.audioWorklet.addModule(modUrl).then(function () {
+        var node = new AudioWorkletNode(ctx, 'piano-tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit' });
+        node.port.onmessage = function (ev) { feed(ev.data); };
+        return ready(node, 'worklet');
+      }, function () { return oldWay(); });
     });
   }
   function onFrame(f) {
@@ -410,6 +432,10 @@
   $('hear').addEventListener('click', function () { if (S.demo) { stopDemo(); prompt(S.cur); } else startDemo(); });
   $('speed').addEventListener('input', function () { $('speedOut').textContent = this.value + '%'; });
   $('names').addEventListener('change', function () { showWanted(S.cur); });
+  // Show or hide the keyboard at the bottom; the choice is remembered.
+  function showKeys(on) { $('keys').hidden = !on; $('keysOn').checked = on; $('names').parentNode.hidden = !on; }
+  showKeys(store.keys !== false);
+  $('keysOn').addEventListener('change', function () { store.keys = this.checked; save(); showKeys(this.checked); if (S.steps.length) setCursor(S.cur); });
   ['from', 'to'].forEach(function (id) { $(id).addEventListener('change', function () { var was = S.listening; stopAll(); applyBars(); setCursor(S.range[0]); showWanted(S.cur); if (was) start(true); else prompt(S.cur); }); });
   function zoom(d) {
     if (!S.osmd) return; var was = S.listening, at = S.cur; stopAll();
@@ -456,7 +482,7 @@
     }
     if (S.audio) {
       var tr = S.audio.stream.getAudioTracks()[0];
-      L.push('Microphone: ' + (tr && tr.label ? tr.label + ', ' : '') + S.audio.ctx.sampleRate + ' Hz' + (S.ear && isFinite(S.ear.refMax) ? ', peak ' + Math.round(S.ear.refMax) + ' dB' : ''));
+      L.push('Microphone: ' + (tr && tr.label ? tr.label + ', ' : '') + S.audio.ctx.sampleRate + ' Hz, ' + S.audio.kind + (S.ear && isFinite(S.ear.refMax) ? ', peak ' + Math.round(S.ear.refMax) + ' dB' : ''));
     }
     L.push('Window: ' + window.innerWidth + ' x ' + window.innerHeight);
     L.push('Browser: ' + navigator.userAgent);
